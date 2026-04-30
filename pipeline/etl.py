@@ -30,101 +30,87 @@ import shutil
 import psycopg2
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
+import redis
 
-def run_etl(spark_session: SparkSession, input_file_dir: str, connections: dict) -> None:
+
+
+def run_etl(spark: SparkSession, landing_dir: str, connections: dict):
     """
-    Main ETL function designed for Stage 2 (Incrementality) and Stage 3 (Idempotency).
-    - Checks for new files using a metadata table in Postgres.
-    - Aggregates taxi data using Spark.
-    - Ensures data is only processed once.
+    Core ETL function:
+    1. Detects new files (Incrementality).
+    2. Processes data with Spark (Aggregation).
+    3. Writes to Postgres (Idempotency).
+    4. Updates Redis cache (Latency/Serving).
     """
+    pg_params = connections['postgres']
+    r_params = connections['redis']
     
-    # --- STEP 1: INITIAL FILE DISCOVERY ---
-    # Get database connection parameters from the config dictionary
-    pg_params = connections["postgres"]
+    # Path configuration from the connections dictionary
+    archive_dir = connections['paths']['archive']
     
-    # Open a short-lived connection to fetch the list of already processed files
+    # --- STEP 1: Incrementality (Check processed files) ---
     conn = psycopg2.connect(**pg_params)
     cur = conn.cursor()
-    
-    # List all Parquet files currently waiting in the landing directory
-    files_on_disk = {f for f in os.listdir(input_file_dir) if f.endswith('.parquet')}
-    
-    # Ensure the tracking table exists (Safety check)
-    cur.execute("CREATE TABLE IF NOT EXISTS processed_files (file_name TEXT PRIMARY KEY);")
-    
-    # Fetch filenames that have been successfully processed in previous runs
     cur.execute("SELECT file_name FROM processed_files")
-    already_processed = {row[0] for row in cur.fetchall()}
+    processed_files = {row[0] for row in cur.fetchall()}
     
-    # Close connection immediately to release locks before Spark starts its work
-    cur.close()
-    conn.close()
+    # Filter files in landing that haven't been processed yet
+    all_files = [f for f in os.listdir(landing_dir) if f.endswith('.parquet')]
+    files_to_process = [f for f in all_files if f not in processed_files]
 
-    # Determine which files are new (Disk minus Database)
-    new_files = sorted(list(files_on_disk - already_processed))
-
-    # Requirement for Stage 2: If no new files, exit without doing anything (No-op)
-    if not new_files:
-        print("Incremental Check: No new files to process. Skipping ETL cycle.")
+    if not files_to_process:
+        print("No new files to process.")
         return
 
-    # --- STEP 2: SPARK PROCESSING LOOP ---
-    for file_name in new_files:
+    for file_name in sorted(files_to_process):
         print(f"Starting Spark processing for: {file_name}")
-        file_path = os.path.join(input_file_dir, file_name)
-        
-        # Read the raw Parquet file into a Spark DataFrame
-        df = spark_session.read.parquet(file_path)
-
-        # Transformation Logic:
-        # 1. Extract Date and Hour from the pickup timestamp
-        # 2. Group by Day, Hour, and Zone
-        # 3. Sum the total_amount to get revenue
-        res_df = df.withColumn("pickup_hour", F.hour("tpep_pickup_datetime")) \
-                   .withColumn("pickup_day", F.to_date("tpep_pickup_datetime")) \
-                   .groupBy(
-                       F.col("pickup_day"), 
-                       F.col("pickup_hour"), 
-                       F.col("PULocationID").alias("pickup_zone_id")
-                   ) \
-                   .agg(F.sum("total_amount").alias("total_revenue"))
-
-        # Write the aggregated results to the Postgres 'hourly_revenue' table
-        # We use mode("append") because the Primary Key in the DB handles idempotency
-        res_df.write \
-            .format("jdbc") \
-            .options(**connections["postgres_jdbc"]) \
-            .option("dbtable", "hourly_revenue") \
-            .mode("append") \
-            .save()
-
-        # --- STEP 3: METADATA UPDATE & ARCHIVING ---
-        # Re-open connection to update the 'processed_files' log and move the file
-        conn = psycopg2.connect(**pg_params)
-        cur = conn.cursor()
+        file_path = os.path.join(landing_dir, file_name)
         
         try:
-            # Mark the file as 'Processed' in the database
-            cur.execute("INSERT INTO processed_files (file_name) VALUES (%s)", (file_name,))
+            # --- STEP 2: Spark Processing & Aggregation ---
+            df = spark.read.parquet(file_path)
             
-            # Move the physical file to the archive directory to keep 'landing' clean
-            archive_dir = connections['paths']['archive']
-            if not os.path.exists(archive_dir):
-                os.makedirs(archive_dir)
-            
-            shutil.move(file_path, os.path.join(archive_dir, file_name))
-            
-            # Commit the transaction (File move + Database record)
-            conn.commit()
-            print(f"Successfully processed and archived: {file_name}")
-            
-        except Exception as e:
-            # If something goes wrong, rollback the DB changes
-            print(f"Error during finalization for {file_name}: {e}")
-            conn.rollback()
-        finally:
-            cur.close()
-            conn.close()
+            # Grouping by day, hour, and zone to reduce data volume
+            aggregated_df = df.withColumn("pickup_day", F.to_date("tpep_pickup_datetime")) \
+                              .withColumn("pickup_hour", F.hour("tpep_pickup_datetime")) \
+                              .groupBy("pickup_day", "pickup_hour", "PULocationID") \
+                              .agg(F.sum("total_amount").alias("total_revenue")) \
+                              .withColumnRenamed("PULocationID", "pickup_zone_id")
 
-    print(f"ETL Cycle Finished: {len(new_files)} total files processed.")
+            # --- STEP 3: Idempotent Write to Postgres ---
+            # We use 'append' mode because the Primary Key in Postgres protects us from duplicates
+            aggregated_df.write \
+                .format("jdbc") \
+                .option("url", pg_params['url']) \
+                .option("dbtable", "hourly_revenue") \
+                .option("user", pg_params['user']) \
+                .option("driver", "org.postgresql.Driver") \
+                .mode("append") \
+                .save()
+
+            # --- STEP 4: Metadata Update & Archiving ---
+            cur.execute("INSERT INTO processed_files (file_name) VALUES (%s)", (file_name,))
+            conn.commit()
+            
+            # Move file to archive to clean the landing zone
+            shutil.move(file_path, os.path.join(archive_dir, file_name))
+            print(f"Successfully processed and archived: {file_name}")
+
+        except Exception as e:
+            conn.rollback()
+            print(f"Error processing {file_name}: {e}")
+
+    # --- STEP 5: Serving Layer Update (Stage 4 - Redis) ---
+    # After processing all files, we refresh the Redis cache with the latest averages.
+    print("Refreshing Redis cache with hourly averages...")
+    cur.execute("SELECT pickup_hour, AVG(total_revenue) FROM hourly_revenue GROUP BY pickup_hour")
+    averages = cur.fetchall()
+    
+    r = redis.Redis(**r_params)
+    for hour, avg_val in averages:
+        # Store pre-computed result in Redis for sub-50ms latency
+        r.set(f"avg_rev_{hour}", float(avg_val))
+    
+    cur.close()
+    conn.close()
+    print("ETL Cycle Finished.")

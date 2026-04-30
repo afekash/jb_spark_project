@@ -21,21 +21,29 @@ from __future__ import annotations
 import psycopg2
 from pipeline import config
 
-import psycopg2
+
+
 
 def migrate(pg_kwargs: dict) -> None:
-    # Establishing connection
+    """
+    Initializes the database schema for the taxi pipeline.
+    This function is idempotent: running it multiple times will not produce errors or duplicates.
+    """
+    # Establishing connection to the Postgres container
     conn = psycopg2.connect(**pg_kwargs)
     cur = conn.cursor()
 
-    # 1. Tracking table for Stage 2 (Incremental Ingest)
+    # --- Stage 2: Incremental Ingest Tracking ---
+    # This table stores the names of files already processed to avoid duplicates.
     cur.execute("""
         CREATE TABLE IF NOT EXISTS processed_files (
             file_name TEXT PRIMARY KEY
         );
     """)
 
-    # 2. Aggregation table for Stage 3 (Idempotent Analyst Store)
+    # --- Stage 3: Analyst Store (Aggregated Data) ---
+    # We use a composite Primary Key (day, hour, zone) to ensure Idempotency.
+    # If the same batch is replayed, the data will not be duplicated.
     cur.execute("""
         CREATE TABLE IF NOT EXISTS hourly_revenue (
             pickup_day DATE,
@@ -46,7 +54,8 @@ def migrate(pg_kwargs: dict) -> None:
         );
     """)
 
-    # 3. Index for Stage 4 (Performance budget < 1s)
+    # --- Stage 4: Performance Indexing ---
+    # Creating an index on day and hour to keep total_revenue queries under 1 second.
     cur.execute("""
         CREATE INDEX IF NOT EXISTS idx_revenue_day_hour 
         ON hourly_revenue (pickup_day, pickup_hour);
@@ -55,4 +64,4 @@ def migrate(pg_kwargs: dict) -> None:
     conn.commit()
     cur.close()
     conn.close()
-    print("Migration: Tables created successfully.")
+    print("Migration: Database schema is ready.")

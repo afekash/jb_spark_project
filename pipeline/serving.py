@@ -10,12 +10,15 @@ Config is read from `pipeline.config` so callers stay arg-less; tests set
 env vars via fixtures.
 """
 from __future__ import annotations
-
-
 import psycopg2
+import redis
 from pipeline import config
 
 def total_revenue(d: str, h: int) -> float:
+    """
+    Stage 3: Fetches total revenue from Postgres.
+    Budget: < 1 second.
+    """
     # 1. Get connection details from config
     pg_params = config.postgres_kwargs()
     
@@ -24,7 +27,6 @@ def total_revenue(d: str, h: int) -> float:
     cur = conn.cursor()
     
     # 3. Query the aggregated table
-    # The WHERE clause uses the index we created in migrate.py for <1s performance
     query = """
         SELECT SUM(total_revenue) 
         FROM hourly_revenue 
@@ -35,10 +37,21 @@ def total_revenue(d: str, h: int) -> float:
     
     cur.close()
     conn.close()
-
-    # 4. Return float result (or 0.0 if None)
+    
+    # Return the sum, or 0.0 if no data found
     return float(result[0]) if result and result[0] is not None else 0.0
 
-
 def avg_revenue(h: int) -> float:
-    raise NotImplementedError("Stage 4: implement avg_revenue — see stages/04-backend-serving/")
+    """
+    Stage 4: Fetches the pre-computed average revenue from Redis.
+    Budget: < 50ms.
+    """
+    # 1. Get Redis connection details
+    r_params = config.redis_kwargs()
+    r = redis.Redis(**r_params)
+    
+    # 2. Get the pre-computed average for the specific hour from Redis
+    val = r.get(f"avg_rev_{h}")
+    
+    # 3. Return the value as float, or 0.0 if not found in cache
+    return float(val) if val is not None else 0.0
