@@ -79,14 +79,21 @@ def run_etl(spark: SparkSession, landing_dir: str, connections: dict):
 
             # --- STEP 3: Idempotent Write to Postgres ---
             # We use 'append' mode because the Primary Key in Postgres protects us from duplicates
+          
+            jdbc_url = pg_params.get('url', 'jdbc:postgresql://spark-postgres:5432/taxi')
+            db_password = pg_params.get('password', 'jb_pass')
+
             aggregated_df.write \
                 .format("jdbc") \
-                .option("url", pg_params['url']) \
+                .option("url", jdbc_url) \
                 .option("dbtable", "hourly_revenue") \
                 .option("user", pg_params['user']) \
+                .option("password", db_password) \
                 .option("driver", "org.postgresql.Driver") \
                 .mode("append") \
                 .save()
+            
+            # If we reached this point, the write was successful.
 
             # --- STEP 4: Metadata Update & Archiving ---
             cur.execute("INSERT INTO processed_files (file_name) VALUES (%s)", (file_name,))
